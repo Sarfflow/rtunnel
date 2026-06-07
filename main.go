@@ -23,8 +23,15 @@ type cliOptions struct {
 	keyFile  string
 	secure   bool
 	debug    bool
+	headers  stringSlice
 	args     []string
 }
+
+// stringSlice 支持重复传入的字符串 flag（如 -H "K: V" -H "K2: V2"）
+type stringSlice []string
+
+func (s *stringSlice) String() string     { return strings.Join(*s, ", ") }
+func (s *stringSlice) Set(v string) error { *s = append(*s, v); return nil }
 
 func main() {
 	opts := parseFlags()
@@ -62,6 +69,8 @@ func parseFlags() cliOptions {
 	flag.BoolVar(&opts.debug, "debug", false, "Enable debug logging")
 	flag.BoolVar(&opts.secure, "s", false, "Short for --secure")
 	flag.BoolVar(&opts.debug, "d", false, "Short for --debug")
+	flag.Var(&opts.headers, "H", "Extra handshake header 'Key: Value' (repeatable, client mode)")
+	flag.Var(&opts.headers, "header", "Same as -H")
 
 	flag.Usage = func() {
 		fmt.Fprintf(os.Stderr, "RTunnel - Reliable TCP over WebSocket tunnel\n\n")
@@ -97,6 +106,7 @@ func runClient(ctx context.Context, opts cliOptions) error {
 	if isStdio {
 		// stdio 模式：直接使用 stdin/stdout
 		client := tunnel.NewClient(remoteURL, "", !opts.secure)
+		client.SetHeaders(opts.headers)
 
 		fmt.Fprintf(os.Stderr, "Starting client (stdio mode)...\n")
 		fmt.Fprintf(os.Stderr, "Remote URL: %s\n", remoteURL)
@@ -136,6 +146,7 @@ func runClient(ctx context.Context, opts cliOptions) error {
 	}
 
 	client := tunnel.NewClient(remoteURL, localAddr, !opts.secure)
+	client.SetHeaders(opts.headers)
 
 	fmt.Printf("Starting client...\n")
 	fmt.Printf("Remote URL: %s\n", remoteURL)
@@ -238,15 +249,12 @@ func reorderArgs(argv []string) []string {
 }
 
 func needsValue(tok string) bool {
-	if strings.HasPrefix(tok, "--") {
-		name := strings.TrimPrefix(tok, "--")
-		if idx := strings.Index(name, "="); idx >= 0 {
-			name = name[:idx]
-		}
-		switch name {
-		case "cert", "key":
-			return true
-		}
+	if strings.Contains(tok, "=") {
+		return false
+	}
+	switch strings.TrimLeft(tok, "-") {
+	case "cert", "key", "H", "header":
+		return true
 	}
 	return false
 }

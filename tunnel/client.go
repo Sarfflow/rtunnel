@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -22,9 +23,10 @@ import (
 
 // Client 负责监听本地 TCP 端口，并为每条入站连接与远端服务器建立可靠隧道。
 type Client struct {
-	remoteURL  string
-	listenAddr string
-	insecure   bool
+	remoteURL    string
+	listenAddr   string
+	insecure     bool
+	extraHeaders http.Header
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -65,6 +67,35 @@ func NewClient(remoteURL, listenAddr string, insecure bool) *Client {
 		dialer:     dialer,
 		sessions:   make(map[string]*protocol.Session),
 		log:        logging.Logger().With("component", "client"),
+	}
+}
+
+// SetHeaders 解析 "Key: Value" 列表，附加到每次 WS 握手请求头（含 probe）。
+// 用于通过需要登录 Cookie 的反向代理网关（如 code-server 端口转发）。
+func (c *Client) SetHeaders(pairs []string) {
+	for _, p := range pairs {
+		idx := strings.Index(p, ":")
+		if idx < 0 {
+			continue
+		}
+		k := strings.TrimSpace(p[:idx])
+		v := strings.TrimSpace(p[idx+1:])
+		if k == "" {
+			continue
+		}
+		if c.extraHeaders == nil {
+			c.extraHeaders = http.Header{}
+		}
+		c.extraHeaders.Add(k, v)
+	}
+}
+
+// applyExtraHeaders 把自定义头并入握手请求头。
+func (c *Client) applyExtraHeaders(h http.Header) {
+	for k, vs := range c.extraHeaders {
+		for _, v := range vs {
+			h.Add(k, v)
+		}
 	}
 }
 
@@ -262,6 +293,7 @@ func (c *Client) dialWebSocket(sessionID string, firstDial bool) (*websocket.Con
 		"X-Session-ID": {sessionID},
 	}
 	header.Set("X-Session-First", strconv.FormatBool(firstDial))
+	c.applyExtraHeaders(header)
 	ctx, cancel := context.WithTimeout(c.ctx, 10*time.Second)
 	defer cancel()
 
@@ -279,9 +311,11 @@ func (c *Client) probeRemote() error {
 	ctx, cancel := context.WithTimeout(c.ctx, 5*time.Second)
 	defer cancel()
 
-	ws, resp, err := c.dialer.DialContext(ctx, c.remoteURL, http.Header{
+	probeHeader := http.Header{
 		"X-Session-ID": {"myth-chatbot"},
-	})
+	}
+	c.applyExtraHeaders(probeHeader)
+	ws, resp, err := c.dialer.DialContext(ctx, c.remoteURL, probeHeader)
 	if err != nil {
 		if resp != nil {
 			return fmt.Errorf("status %d: %w", resp.StatusCode, err)
