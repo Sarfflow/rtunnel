@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"sync"
@@ -70,6 +71,15 @@ func NewClient(remoteURL, listenAddr string, insecure bool) *Client {
 	}
 }
 
+// RedactRemoteURL returns only the endpoint needed for diagnostics.
+func RedactRemoteURL(raw string) string {
+	parsed, err := url.Parse(raw)
+	if err != nil || parsed.Scheme == "" || parsed.Host == "" {
+		return "<redacted>"
+	}
+	return parsed.Scheme + "://" + parsed.Host
+}
+
 // SetHeaders 解析 "Key: Value" 列表，附加到每次 WS 握手请求头（含 probe）。
 // 用于通过需要登录 Cookie 的反向代理网关（如 code-server 端口转发）。
 func (c *Client) SetHeaders(pairs []string) {
@@ -108,12 +118,12 @@ func (c *Client) Start() error {
 
 	if err := c.probeRemote(); err != nil {
 		_ = listener.Close()
-		return fmt.Errorf("probe remote %s: %w", c.remoteURL, err)
+		return fmt.Errorf("probe remote %s: %w", RedactRemoteURL(c.remoteURL), err)
 	}
 
 	c.log.Info("client started",
 		"local_addr", listener.Addr().String(),
-		"remote_url", c.remoteURL,
+		"remote_url", RedactRemoteURL(c.remoteURL),
 		"insecure", c.insecure,
 	)
 
@@ -144,11 +154,11 @@ func (c *Client) Start() error {
 // StartStdio 启动 stdio 模式的客户端，直接使用 stdin/stdout 作为连接
 func (c *Client) StartStdio() error {
 	if err := c.probeRemote(); err != nil {
-		return fmt.Errorf("probe remote %s: %w", c.remoteURL, err)
+		return fmt.Errorf("probe remote %s: %w", RedactRemoteURL(c.remoteURL), err)
 	}
 
 	c.log.Info("client started (stdio mode)",
-		"remote_url", c.remoteURL,
+		"remote_url", RedactRemoteURL(c.remoteURL),
 		"insecure", c.insecure,
 	)
 
