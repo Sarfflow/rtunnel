@@ -5,6 +5,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"net"
 	"net/url"
 	"os"
@@ -19,12 +20,13 @@ import (
 )
 
 type cliOptions struct {
-	certFile string
-	keyFile  string
-	secure   bool
-	debug    bool
-	headers  stringSlice
-	args     []string
+	certFile    string
+	keyFile     string
+	secure      bool
+	debug       bool
+	remoteURLFD int
+	headers     stringSlice
+	args        []string
 }
 
 // stringSlice 支持重复传入的字符串 flag（如 -H "K: V" -H "K2: V2"）
@@ -36,6 +38,18 @@ func (s *stringSlice) Set(v string) error { *s = append(*s, v); return nil }
 func main() {
 	opts := parseFlags()
 	logging.SetDebug(opts.debug)
+	if opts.remoteURLFD >= 0 {
+		if len(opts.args) != 1 {
+			fmt.Fprintln(os.Stderr, "Error: --remote-url-fd requires one local address")
+			os.Exit(1)
+		}
+		remoteURL, err := readRemoteURLFD(opts.remoteURLFD)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "Error: read remote URL: %v\n", err)
+			os.Exit(1)
+		}
+		opts.args = append([]string{remoteURL}, opts.args...)
+	}
 
 	if len(opts.args) != 2 {
 		fmt.Fprintf(os.Stderr, "Error: invalid number of arguments\n\n")
@@ -69,6 +83,7 @@ func parseFlags() cliOptions {
 	flag.BoolVar(&opts.debug, "debug", false, "Enable debug logging")
 	flag.BoolVar(&opts.secure, "s", false, "Short for --secure")
 	flag.BoolVar(&opts.debug, "d", false, "Short for --debug")
+	flag.IntVar(&opts.remoteURLFD, "remote-url-fd", -1, "Read the client remote URL from an inherited file descriptor")
 	flag.Var(&opts.headers, "H", "Extra handshake header 'Key: Value' (repeatable, client mode)")
 	flag.Var(&opts.headers, "header", "Same as -H")
 
@@ -77,6 +92,7 @@ func parseFlags() cliOptions {
 		fmt.Fprintf(os.Stderr, "Usage:\n")
 		fmt.Fprintf(os.Stderr, "  Server mode:  rtunnel <target_addr> <listen_addr> [options]\n")
 		fmt.Fprintf(os.Stderr, "  Client mode:  rtunnel <remote_url> <local_addr> [options]\n")
+		fmt.Fprintf(os.Stderr, "  Client (URL FD): rtunnel --remote-url-fd <fd> <local_addr> [options]\n")
 		fmt.Fprintf(os.Stderr, "  Client (stdio): rtunnel <remote_url> stdio://<target_addr> [options]\n\n")
 		fmt.Fprintf(os.Stderr, "Options:\n")
 		flag.PrintDefaults()
@@ -109,7 +125,7 @@ func runClient(ctx context.Context, opts cliOptions) error {
 		client.SetHeaders(opts.headers)
 
 		fmt.Fprintf(os.Stderr, "Starting client (stdio mode)...\n")
-		fmt.Fprintf(os.Stderr, "Remote URL: %s\n", remoteURL)
+		fmt.Fprintf(os.Stderr, "Remote URL: %s\n", tunnel.RedactRemoteURL(remoteURL))
 		if opts.secure {
 			fmt.Fprintf(os.Stderr, "TLS verification: enabled\n")
 		} else {
@@ -149,7 +165,7 @@ func runClient(ctx context.Context, opts cliOptions) error {
 	client.SetHeaders(opts.headers)
 
 	fmt.Printf("Starting client...\n")
-	fmt.Printf("Remote URL: %s\n", remoteURL)
+	fmt.Printf("Remote URL: %s\n", tunnel.RedactRemoteURL(remoteURL))
 	fmt.Printf("Local bind: %s\n", localAddr)
 	if opts.secure {
 		fmt.Println("TLS verification: enabled")
@@ -253,10 +269,31 @@ func needsValue(tok string) bool {
 		return false
 	}
 	switch strings.TrimLeft(tok, "-") {
-	case "cert", "key", "H", "header":
+	case "cert", "key", "H", "header", "remote-url-fd":
 		return true
 	}
 	return false
+}
+
+func readRemoteURLFD(fd int) (string, error) {
+	file := os.NewFile(uintptr(fd), "remote-url")
+	if file == nil {
+		return "", errors.New("invalid file descriptor")
+	}
+	defer file.Close()
+	const maxRemoteURLBytes = 65535
+	data, err := io.ReadAll(io.LimitReader(file, maxRemoteURLBytes+1))
+	if err != nil {
+		return "", err
+	}
+	if len(data) > maxRemoteURLBytes {
+		return "", errors.New("remote URL is too large")
+	}
+	remoteURL := strings.TrimSpace(string(data))
+	if remoteURL == "" {
+		return "", errors.New("remote URL is empty")
+	}
+	return remoteURL, nil
 }
 
 func isRemoteEndpoint(value string) bool {
@@ -270,18 +307,19 @@ func normalizeRemoteURL(raw string) (string, error) {
 	if raw == "" {
 		return "", errors.New("remote url is empty")
 	}
-	switch {
-	case strings.HasPrefix(raw, "ws://"), strings.HasPrefix(raw, "wss://"):
+	parsed, err := url.Parse(raw)
+	if err != nil || parsed.Host == "" {
+		return "", errors.New("invalid remote url")
+	}
+	switch parsed.Scheme {
+	case "ws", "wss":
 		return raw, nil
-	case strings.HasPrefix(raw, "http://"):
+	case "http":
 		return "ws" + raw[4:], nil
-	case strings.HasPrefix(raw, "https://"):
+	case "https":
 		return "wss" + raw[5:], nil
 	default:
-		if _, err := url.Parse(raw); err != nil {
-			return "", fmt.Errorf("invalid remote url: %w", err)
-		}
-		return "", fmt.Errorf("remote url must start with ws://, wss://, http://, or https://: %s", raw)
+		return "", errors.New("remote url must start with ws://, wss://, http://, or https://")
 	}
 }
 
